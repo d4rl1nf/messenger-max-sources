@@ -1,0 +1,428 @@
+image: node:24
+
+stages:
+  - build
+  - sign
+  - package
+  - final
+  - deploy
+  - scan
+
+variables:
+  RUNNER_TAG:
+    value: "alma8"
+    description: "Choose Platform Runner"
+    options:
+      - "oneme-web-desktop-linux"
+      - "oneme-web-desktop-windows"
+      - "oneme-web-desktop-macos"
+      - "alma8"
+
+  APPLE_NOTARIZE:
+    value: "false"
+    description: "Enable notarization for macOS build"
+    options:
+      - "true"
+      - "false"
+
+  APPLE_KEYCHAIN_PROFILE: ""
+
+  NPM_CONFIG_REGISTRY: "https://oneart.vkteam.ru/repository/npm/"
+  INPUT_INDEX_URL: https://IPY_UTILS_TOKEN:${IPY_UTILS_TOKEN}@gitlab.corp.mail.ru/api/v4/projects/44359/packages/pypi/simple
+  ONEART_INDEX_URL: https://oneart.vkteam.ru/repository/pypi/simple
+  PRODUCT_NAME: "MAX-Electron"
+  ARTIFACT_NAME: "${CI_COMMIT_SHORT_SHA}-${CI_PIPELINE_ID}"
+
+  NPM_CONFIG_CACHE: "${CI_PROJECT_DIR}/.npm-cache"
+  PIP_CACHE_DIR: "${CI_PROJECT_DIR}/.pip-cache"
+  ELECTRON_CACHE_DIR: "${CI_PROJECT_DIR}/.cache/electron"
+
+  WINDOWS_RESOURCE_GROUP: "windows-${CI_PIPELINE_ID}"
+  WIN_CACHE_KEY: "${CI_COMMIT_REF_SLUG}-windows"
+  VENV_DIR: "${CI_PROJECT_DIR}\\venv"
+
+  AWS_ACCESS_KEY_ID: oneme-client-infra
+  AWS_ENDPOINT_URL: https://s3.oneme.one-infra.ru
+  AWS_BUCKET_NAME: oneme-web
+  NO_PROXY: s3.oneme.one-infra.ru
+
+  MANIFEST_MODULE_NAME: oneme_static_landing
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+      variables:
+        PUBLISH_URL: "https://web-test.oneme.ru/s/electron"
+        S3_PATH: "master/s/electron"
+    - if: $CI_COMMIT_BRANCH =~ /^release\/.*/
+      variables:
+        PUBLISH_URL: "https://download.max.ru/electron"
+        S3_PATH: "prod/web_static/oneme_static_landing/electron"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        PUBLISH_URL: "https://web-test.oneme.ru/s/electron"
+
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - ${CI_PROJECT_DIR}/.npm-cache/
+    - ${CI_PROJECT_DIR}/.pip-cache/
+    - ${CI_PROJECT_DIR}/node_modules/
+    - ${CI_PROJECT_DIR}/.cache/electron/
+    - ${CI_PROJECT_DIR}/.cache/electron-builder/
+  policy: pull-push
+
+.unix_env:
+  before_script:
+    - |
+      mkdir -p "${NPM_CONFIG_CACHE}" "${PIP_CACHE_DIR}" "${ELECTRON_CACHE_DIR}"
+      echo "registry=${NPM_CONFIG_REGISTRY}" > "${CI_PROJECT_DIR}/.npmrc"
+      echo "strict-ssl=false" >> "${CI_PROJECT_DIR}/.npmrc"
+      npm config set fund false --userconfig="${CI_PROJECT_DIR}/.npmrc"
+      npm config set audit false --userconfig="${CI_PROJECT_DIR}/.npmrc"
+      npm config set cache "${NPM_CONFIG_CACHE}" --userconfig="${CI_PROJECT_DIR}/.npmrc"
+      npm ci --no-audit --prefer-offline --legacy-peer-deps --force --verbose && npx electron-rebuild
+  script:
+    - npm cache verify
+
+.windows_env:
+  tags:
+    - oneme-web-desktop-windows
+  resource_group: $WINDOWS_RESOURCE_GROUP
+  cache:
+    key: ${WIN_CACHE_KEY}
+    paths:
+      - ${CI_PROJECT_DIR}/node_modules/
+      - ${CI_PROJECT_DIR}/.npm-cache/
+      - ${CI_PROJECT_DIR}/.pip-cache/
+      - ${CI_PROJECT_DIR}/.cache/
+      - ${CI_PROJECT_DIR}/venv/
+      - ${CI_PROJECT_DIR}/.cache/electron/
+      - ${CI_PROJECT_DIR}/.cache/electron-builder/
+  variables:
+    TOKEN_NAME: "mnogoprilozhniy"
+    WIN_CSC_ENABLE: "false"
+    ELECTRON_BUILDER_CACHE: "C:\\GitLabRunner\\.cache\\electron-builder"
+    ELECTRON_CACHE: "C:\\GitLabRunner\\.cache\\electron"
+    LOCALAPPDATA: "C:\\GitLabRunner\\.cache"
+  before_script:
+    - |
+      New-Item -ItemType Directory -Force -Path "$env:NPM_CONFIG_CACHE" | Out-Null
+      New-Item -ItemType Directory -Force -Path "$env:PIP_CACHE_DIR" | Out-Null
+      New-Item -ItemType Directory -Force -Path "$env:ELECTRON_CACHE_DIR" | Out-Null
+      "registry=$env:NPM_CONFIG_REGISTRY" | Out-File -FilePath "$env:CI_PROJECT_DIR\.npmrc" -Encoding ASCII
+      "strict-ssl=false" | Out-File -FilePath "$env:CI_PROJECT_DIR\.npmrc" -Append -Encoding ASCII
+      npm config set fund false --userconfig="$env:CI_PROJECT_DIR\.npmrc"
+      npm config set audit false --userconfig="$env:CI_PROJECT_DIR\.npmrc"
+      npm config set cache "$env:NPM_CONFIG_CACHE" --userconfig="$env:CI_PROJECT_DIR\.npmrc"
+      npm ci --no-audit --legacy-peer-deps --force --verbose && npx electron-rebuild
+  script:
+    - npm cache verify
+
+.activate_venv_pwsh: &activate_venv_pwsh
+  - |
+    $activatePath = "${VENV_DIR}\\Scripts\\Activate.ps1"
+    if (-not (Test-Path $activatePath)) { throw "Venv activation script not found" }
+    . $activatePath
+    python --version
+    pip --version
+
+.activate_venv_bash: &activate_venv_bash
+  - echo "Install python packages"
+  - python3.9 -m venv venv
+  - source venv/bin/activate
+  - python --version
+  - pip --version
+
+.upload_to_s3:
+  stage: deploy
+  tags:
+    - ${RUNNER_TAG}
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == "master"'
+      when: on_success
+  before_script:
+    - *activate_venv_bash
+  script:
+    - |
+      for file in ${ARTIFACT_PATHS}; do
+        if [ -f "$file" ]; then
+          aws --no-verify-ssl --endpoint-url $AWS_ENDPOINT_URL s3 cp "$file" "s3://${AWS_BUCKET_NAME}/${S3_PATH}/$(basename $file)"
+          echo "Uploaded $file to s3://${AWS_BUCKET_NAME}/${S3_PATH}/$(basename $file)"
+          aws --no-verify-ssl --endpoint-url $AWS_ENDPOINT_URL s3 cp "$file" "s3://${AWS_BUCKET_NAME}/${S3_PATH}/${APP_VERSION}/$(basename $file)"
+          echo "Uploaded $file to s3://${AWS_BUCKET_NAME}/${S3_PATH}/${APP_VERSION}/$(basename $file)"
+        else
+          echo "File $file not found!" >&2
+          exit 1
+        fi
+      done
+      if [[ $CI_COMMIT_BRANCH =~ ^release/ ]]; then
+        echo "Download s3 static manifest"
+        aws --no-verify-ssl --endpoint-url $AWS_ENDPOINT_URL s3 cp s3://$AWS_BUCKET_NAME/prod/web_static.json web_static.json
+        export LANDING_VERSION=$(jq -r '.modules.oneme_static_landing.version' web_static.json)
+        [ -z $LANDING_VERSION ] && echo "Error: Version is empty" && exit 1 || echo "$MANIFEST_MODULE_NAME version $LANDING_VERSION"
+        echo "Update time s3 static manifest"
+        pip install --index-url $INPUT_INDEX_URL ipy-static-manifest --extra-index-url $ONEART_INDEX_URL
+        ipy-static-manifest --module=$MANIFEST_MODULE_NAME --version=$LANDING_VERSION --manifest-path web_static.json
+        echo "Upload s3 static manifest"
+        aws --no-verify-ssl --endpoint-url $AWS_ENDPOINT_URL s3 cp web_static.json s3://$AWS_BUCKET_NAME/prod/web_static.json
+      else
+          echo "Not release branch, manifest don't update"
+      fi
+
+set-version:
+  stage: build
+  tags:
+    - alma8
+  script:
+    - |
+      COMMIT_PATCH="$(echo $CI_COMMIT_MESSAGE | grep -oP '\[PATCH_VERSION:\K\d+' || echo '0')"
+      VERSION_PATCH="${PATCH_VERSION:-${COMMIT_PATCH}}"
+    - VERSION_YEAR=$(date +%y)
+    - VERSION_MONTH=$(date +%-m)
+    - VERSION_BUILD="$CI_PIPELINE_IID"
+    - APP_VERSION="${VERSION_YEAR}.${VERSION_MONTH}.${VERSION_PATCH}"
+    - echo "APP_VERSION=$APP_VERSION" >> version.env
+    - echo "APP_VERSION=$APP_VERSION"
+    - jq --arg ver "$APP_VERSION" '.version = $ver' package.json > temp.json && mv temp.json package.json
+  artifacts:
+    reports:
+      dotenv: version.env
+    paths:
+      - package.json
+    expire_in: 1 day
+
+build-web:
+  stage: build
+  tags:
+    - ${RUNNER_TAG}
+  needs: [set-version]
+  extends: [.unix_env]
+  script:
+    - npm run build
+  artifacts:
+    paths:
+      - out/
+    expire_in: 1 day
+
+build-win:
+  stage: build
+  needs: [set-version]
+  extends: [.windows_env]
+  script:
+    - npm run build:win -- --dir --config.forceCodeSigning=false
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+
+sign-win:
+  stage: sign
+  needs: [set-version, build-win]
+  extends: [.windows_env]
+  script:
+    - if (-not (Test-Path "${VENV_DIR}")) { python -m venv "${VENV_DIR}" }
+    - *activate_venv_pwsh
+    - pip install --index-url $INPUT_INDEX_URL ipy-win-sign==0.0.2 --extra-index-url $ONEART_INDEX_URL
+    - ipy-win-sign --dir dist/win-unpacked/
+  artifacts:
+    name: "${PRODUCT_NAME}-${APP_VERSION}-${CI_PIPELINE_IID}-sign"
+    paths:
+      - dist/
+    expire_in: 1 day
+
+package-win:
+  stage: package
+  needs: [set-version, sign-win]
+  extends: [.windows_env]
+  script:
+    - npx electron-builder --win nsis --prepackaged dist/win-unpacked/ --config.forceCodeSigning=false
+    - cp dist/latest.yml "latest-win.yml"
+  artifacts:
+    name: "${PRODUCT_NAME}-${APP_VERSION}-${CI_PIPELINE_IID}-package"
+    paths:
+      - dist/
+      - "latest-win.yml"
+    expire_in: 1 day
+
+sign-win-exe:
+  stage: final
+  needs: [set-version, sign-win, package-win]
+  extends: [.windows_env]
+  script:
+    - if (-not (Test-Path "${VENV_DIR}")) { python -m venv "${VENV_DIR}" }
+    - *activate_venv_pwsh
+    - $exeFile = (Get-ChildItem "dist/MAX*.exe").FullName
+    - ipy-win-sign --file "$exeFile"
+    - mv dist/MAX*.exe ./
+    - echo "STATUS_WIN=success" >> build_status.env
+  artifacts:
+    paths:
+      - MAX*.exe
+    expire_in: 1 week
+    reports:
+      dotenv: build_status.env
+
+package-mac:
+  stage: package
+  extends: [.unix_env]
+  needs: [set-version, build-web]
+  tags:
+    - "oneme-web-desktop-macos"
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == "master"'
+      variables:
+        APPLE_NOTARIZE: "true"
+        APPLE_KEYCHAIN_PROFILE: "OneMe_MAS"
+      when: on_success
+    - if: '$APPLE_NOTARIZE == "true"'
+      variables:
+        APPLE_KEYCHAIN_PROFILE: "OneMe_MAS"
+      when: on_success
+    - when: always
+  script:
+    - npm install dmg-license --save-optional --legacy-peer-deps --force --verbose
+    - npm run build
+    - npm run build:mac
+    #    - if [ "$APPLE_NOTARIZE" = "true" ]; then
+    #      xcrun stapler validate dist/mac-universal/MAX.app;
+    #      fi
+    - mv dist/MAX*.dmg ./
+    - mv dist/MAX*.zip ./
+    - cp dist/latest-mac.yml latest-mac.yml
+    - echo "STATUS_MAC=success" >> build_status.env
+  artifacts:
+    name: "${PRODUCT_NAME}-${APP_VERSION}-${CI_PIPELINE_IID}"
+    paths:
+      - MAX*.dmg
+      - MAX*.zip
+      - "latest-mac.yml"
+    expire_in: 1 week
+    reports:
+      dotenv: build_status.env
+
+package-linux:
+  stage: package
+  extends: [.unix_env]
+  needs: [set-version, build-web]
+  tags:
+    - ${RUNNER_TAG}
+  script:
+    - unset LD_LIBRARY_PATH || true
+    - rpmbuild --version
+    - npm run build:linux
+    - mv dist/MAX*.AppImage ./
+    - mv dist/MAX*.deb ./
+    - mv dist/MAX*.rpm ./
+    - cp dist/latest-linux.yml latest-linux.yml
+    - echo "STATUS_LINUX=success" >> build_status.env
+  artifacts:
+    name: "${PRODUCT_NAME}-${APP_VERSION}-${CI_PIPELINE_IID}"
+    paths:
+      - MAX*.AppImage
+      - MAX*.deb
+      - MAX*.rpm
+      - "latest-linux.yml"
+    expire_in: 1 week
+    reports:
+      dotenv: build_status.env
+
+check-all-succeeded:
+  stage: final
+  tags:
+    - ${RUNNER_TAG}
+  script:
+    - echo "Checking all build status variables..."
+    - if [ "$STATUS_WIN" != "success" ]; then echo "Windows failed"; exit 1; fi
+    - if [ "$STATUS_LINUX" != "success" ]; then echo "❌ Linux failed"; exit 1; fi
+    - if [ "$STATUS_MAC" != "success" ]; then echo "❌ macOS failed"; exit 1; fi
+    - echo "✅ All platforms succeeded"
+  needs:
+    - job: sign-win-exe
+      optional: true
+    - job: package-mac
+      optional: true
+    - job: package-linux
+      optional: true
+  when: always
+
+upload-apptracer:
+  stage: final
+  tags:
+    - ${RUNNER_TAG}
+  needs: [set-version, build-web, check-all-succeeded]
+  variables:
+    TRACER_URL: https://plugin-api.apptracer.ru/api/sourcemap/upload
+    TRACER_ARCHIVE_NAME: oneme-web-electron-sourcemaps
+    TRACER_DIR: apptracer-maps
+  script:
+    - mkdir -p $TRACER_DIR
+    - find out/ -type f -name "*.map" -exec cp --parents {} $TRACER_DIR/ \;
+    - *activate_venv_bash
+    - pip install --index-url $INPUT_INDEX_URL ipy-archive ipy-upload-tracer --extra-index-url $ONEART_INDEX_URL
+    - ipy-archive create --type zip --source $TRACER_DIR --output ./ --name $TRACER_ARCHIVE_NAME --level 9
+    - ipy-archive list --type zip --source $TRACER_ARCHIVE_NAME.zip
+    - ipy-upload-tracer --url $TRACER_URL --token $PROD_PUBLIC_TRACER_PLUGIN --version-name $APP_VERSION --version-code $CI_PIPELINE_IID --file-path $TRACER_ARCHIVE_NAME.zip
+    - rm -rf $TRACER_DIR $TRACER_ARCHIVE_NAME.zip
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH =~ /^release\//'
+      when: on_success
+
+deploy-win:
+  stage: deploy
+  needs: [set-version, package-win, sign-win-exe]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+      when: on_success
+  variables:
+    ARTIFACT_PATHS: "MAX*.exe latest-win.yml"
+    PLATFORM: "windows"
+  extends: .upload_to_s3
+
+deploy-linux:
+  stage: deploy
+  needs: [set-version, package-linux]
+  variables:
+    ARTIFACT_PATHS: "MAX*.AppImage MAX*.deb MAX*.rpm latest-linux.yml"
+    PLATFORM: "linux"
+  extends: .upload_to_s3
+
+deploy-mac:
+  stage: deploy
+  needs: [set-version, package-mac]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
+      when: on_success
+  variables:
+    ARTIFACT_PATHS: "MAX*.dmg MAX*.zip latest-mac.yml"
+    PLATFORM: "macos"
+  extends: .upload_to_s3
+
+scan-vt:
+  stage: scan
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == "master"'
+      when: on_success
+  needs: [set-version, sign-win-exe]
+  extends: [.windows_env]
+  script:
+    - if (-not (Test-Path "${VENV_DIR}")) { python -m venv "${VENV_DIR}" }
+    - *activate_venv_pwsh
+    - pip install --index-url $INPUT_INDEX_URL ipy-vt==0.0.2 --extra-index-url $ONEART_INDEX_URL
+    - $exeFile = (Get-ChildItem "MAX*.exe").FullName
+    - ipy-vt scan --apikey $VIRUSTOTAL_APIKEY_ELECTRON --file "$exeFile"
+    - ipy-vt notify
+
+scan-kaspersky:
+  stage: scan
+  rules:
+    - if: '$CI_COMMIT_BRANCH =~ /^release\// || $CI_COMMIT_BRANCH == "master"'
+      when: on_success
+  needs: [set-version, sign-win-exe]
+  extends: [.windows_env]
+  script:
+    - if (-not (Test-Path "${VENV_DIR}")) { python -m venv "${VENV_DIR}" }
+    - *activate_venv_pwsh
+    - pip install --index-url $INPUT_INDEX_URL ipy-kaspersky==0.0.2 --extra-index-url $ONEART_INDEX_URL
+    - $exeFile = (Get-ChildItem "MAX*.exe").FullName
+    - ipy-kaspersky upload --login wl-MailRu --password $KASPERSKY_FTPS_PASSWORD --file $exeFile

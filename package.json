@@ -1,0 +1,22 @@
+{
+  "name": "max",
+  "productName": "MAX",
+  "version": "25.8.0",
+  "description": "MAX",
+  "main": "./out/main/index.js",
+  "author": "https://max.ru",
+  "homepage": "https://max.ru",
+  "type": "module",
+  "scripts": {
+    "start": "electron ./out/main/index.js"
+  },
+  "dependencies": {
+    "@electron-toolkit/preload": "^3.0.1",
+    "@electron-toolkit/utils": "^4.0.0",
+    "electron-store": "^10.1.0",
+    "electron-updater": "^6.3.9"
+  },
+  "optionalDependencies": {
+    "dmg-license": "^1.0.11"
+  }
+}
